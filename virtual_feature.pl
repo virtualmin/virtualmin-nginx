@@ -290,8 +290,8 @@ if (!$d->{'alias'}) {
 	# Setup the selected PHP mode
 	&virtual_server::save_domain_php_mode($d, $mode);
 
-	# Enable selected CGI mode from template
-	my $cgimode = $tmpl->{'web_cgimode'};
+	# A restore gets its CGI mode from the backed-up server block.
+	my $cgimode = $d->{'notmplcgimode'} ? '' : $tmpl->{'web_cgimode'};
 	if ($cgimode eq 'fcgiwrap' && &feature_web_supports_cgi()) {
 		&feature_web_save_domain_cgi_mode($d, 'fcgiwrap');
 		}
@@ -607,13 +607,25 @@ if (!$d->{'alias'}) {
 			&virtual_server::delete_php_fpm_pool($oldd);
 			&virtual_server::create_php_fpm_pool($d);
 			}
-		if (&feature_web_supports_cgi()) {
-			# Also fix the CGI wrapper
-			&delete_fcgiwrap_server($oldd);
-			&setup_fcgiwrap_server($d);
-			}
 		&$virtual_server::second_print(
 			$virtual_server::text{'setup_done'});
+		}
+
+	# The socket keeps its ID on rename. Refresh the worker's credentials
+	# and migrate the handler if this site still uses a legacy socket.
+	if (($d->{'user'} ne $oldd->{'user'} || $d->{'ugroup'} ne $oldd->{'ugroup'} ||
+	     $d->{'dom'} ne $oldd->{'dom'}) && $d->{'nginx_fcgiwrap_port'}) {
+		my $err = &prepare_fcgiwrap_server($d);
+		my $port = &virtual_server::get_fcgiwrap_socket_file($d);
+		if (!$err && $d->{'nginx_fcgiwrap_port'} ne $port) {
+			$err = &reload_fcgiwrap_handlers();
+			if (!$err) {
+				&virtual_server::delete_legacy_fcgiwrap_server($oldd,
+					$oldd->{'nginx_fcgiwrap_port'}, "/var/php-nginx");
+				$d->{'nginx_fcgiwrap_port'} = $port;
+				}
+			}
+		&$virtual_server::second_print($err) if ($err);
 		}
 
 	# Repair log access when the domain or its owner changes
@@ -975,16 +987,14 @@ if (!$d->{'alias'}) {
 		}
 	}
 
-# Make sure fcgiwrap server is running
+# Check the listening socket even when the CGI worker is idle.
 if ($d->{'nginx_fcgiwrap_port'}) {
-	&foreign_require("init");
-	my $name = &init_script_fcgiwrap_name($d);
-	my $st = &init::action_status($name);
-	if (!$st) {
-		return $text{'feat_evalidatefcgiwrapinit'};
+	my $st = &virtual_server::get_fcgiwrap_status($d);
+	if ($st == 0) {
+		return $text{'feat_efcgiwrapunit'};
 		}
-	elsif (!&init::status_action($name)) {
-		return $text{'feat_evalidatefcgiwraprun'};
+	elsif ($st == 1) {
+		return $text{'feat_efcgiwrapsocket'};
 		}
 	}
 
@@ -1229,7 +1239,8 @@ return -1;		# PHP is always run as domain owner
 
 sub feature_web_supports_cgi
 {
-return &has_command("fcgiwrap") ? 1 : 0;
+# fcgiwrap sockets are created by systemd.
+return &has_command("fcgiwrap") && &foreign_installed("systemd") ? 1 : 0;
 }
 
 sub feature_web_supported_php_modes
@@ -2934,6 +2945,9 @@ sub feature_restore
 {
 my ($d, $file, undef, undef, undef, $oldd) = @_;
 return 1 if ($d->{'alias'});
+# A website-only restore passes an empty backup record. It provides no old
+# address to replace, even when the target already listens on its current IP.
+$oldd = undef if ($oldd && !%$oldd);
 my $need_restart = 0;
 
 # Replace lines in the server block with those from the backup file
@@ -2948,6 +2962,9 @@ if (!$server) {
 	}
 my $alog = &get_nginx_log($d, 0);
 my $elog = &get_nginx_log($d, 1);
+# Older domain records may only name the local TLS files in the live vhost.
+my $cert = $d->{'ssl_cert'} || &feature_get_web_ssl_file($d, 'cert');
+my $key = $d->{'ssl_key'} || &nginx::find_value("ssl_certificate_key", $server);
 if ($server->{'file'} eq &nginx::get_add_to_file($d->{'dom'}) &&
     $config{'add_to'} && -d $config{'add_to'} &&
     -s $file."_complete") {
@@ -2967,6 +2984,7 @@ else {
 &nginx::flush_config_cache();
 $server = &find_domain_server($d);
 if (!$server) {
+	&nginx::unlock_all_config_files();
 	&$virtual_server::second_print(
 		&text('feat_erestorefind', $d->{'dom'}));
 	return 0;
@@ -3026,11 +3044,56 @@ if ($oldd && $oldd->{'nginx_php_port'} ne $d->{'nginx_php_port'}) {
 		}
 	}
 
+# Restore the backed-up CGI mode using this site's ID and Unix owner.
+# A website-only backup may contain the handler without a domain record.
+my ($cgi, $port) = &fcgiwrap_location($server);
+my $new = &virtual_server::get_fcgiwrap_socket_file($d);
+my $old = $d->{'nginx_fcgiwrap_port'};
+my $saved;
+if ($oldd) {
+	$saved = $oldd->{'nginx_fcgiwrap_port'};
+	}
+elsif ($port && ($port eq $new ||
+		 $port =~ m{^/run/virtualmin-fcgiwrap/\d+\.sock$} ||
+		 $port =~ m{^/var/fcgiwrap/\d+\.sock/socket$})) {
+	$saved = $port;
+	}
+my $cgierr;
+if ($saved) {
+	if (!$port || ($port ne $saved && $port ne $new)) {
+		# A custom CGI handler belongs to the administrator.
+		$cgierr = &text('feat_ecgihandler', $d->{'dom'});
+		}
+	else {
+		# Never reload a restored handler pointing at a different site.
+		&nginx::save_directive($cgi, "fastcgi_pass", [ "unix:$new" ])
+			if ($port ne $new);
+		my ($ok, $out) = &setup_fcgiwrap_server($d);
+		$cgierr = $out if (!$ok);
+		}
+	}
+elsif ($old) {
+	# CGI was disabled in the backup. Remove the target's unused units.
+	&delete_fcgiwrap_server($d);
+	delete($d->{'nginx_fcgiwrap_port'});
+	}
+
+# Install both TLS files and their directives before any CGI migration reload.
+&restore_nginx_ssl_files($d, $file, $server, $cert, $key);
 &nginx::flush_config_file_lines();
 &nginx::unlock_all_config_files();
+if ($saved && !$cgierr) {
+	# A live legacy site still needs its old socket until the reload.
+	if ($old && $old ne $new && !$d->{'wasmissing'}) {
+		$cgierr = &reload_fcgiwrap_handlers();
+		&virtual_server::delete_legacy_fcgiwrap_server(
+			$d, $old, "/var/php-nginx") if (!$cgierr);
+		}
+	$d->{'nginx_fcgiwrap_port'} = $new if (!$cgierr);
+	}
 &virtual_server::register_post_action(
 	\&print_apply_nginx, $need_restart);
-&$virtual_server::second_print($virtual_server::text{'setup_done'});
+&$virtual_server::second_print($cgierr || $virtual_server::text{'setup_done'});
 
 # Correct system-specific entries in PHP config files
 if ($oldd) {
@@ -3066,38 +3129,52 @@ if (-r $file."_alog") {
 	&$virtual_server::second_print($virtual_server::text{'setup_done'});
 	}
 
-# Restore SSL cert and key, unless shared
+return $cgierr ? 0 : 1;
+}
+
+# restore_nginx_ssl_files(&domain, backup-file, &server, local-cert, local-key)
+# Install the saved certificate and key at their destination and point the
+# restored server at those files. Shared certificates stay with their owner.
+sub restore_nginx_ssl_files
+{
+my ($d, $file, $server, $cert, $key) = @_;
+return if (!$d->{'ssl_same'} && !-r $file."_cert" && !-r $file."_key" &&
+	   !-r $file."_ca");
 if (!$d->{'ssl_same'}) {
-	my $cert = $d->{'ssl_cert'} || &feature_get_web_ssl_file($d, 'cert');
-	my $key = $d->{'ssl_key'} || &feature_get_web_ssl_file($d, 'key');
-	my $ca = $d->{'ssl_chain'} || &feature_get_web_ssl_file($d, 'ca');
-	if ($cert && -r $file."_cert") {
-		&lock_file($cert);
-		&virtual_server::write_ssl_file_contents($d, $cert, $file."_cert");
-		&unlock_file($cert);
+	# When restoring onto an HTTP site, allocate local certificate paths.
+	$cert ||= &virtual_server::default_certificate_file($d, 'cert');
+	$key ||= &virtual_server::default_certificate_file($d, 'key');
+	my $ca = $d->{'ssl_chain'} ||
+		 &virtual_server::default_certificate_file($d, 'ca');
+	$d->{'ssl_cert'} = $cert;
+	$d->{'ssl_key'} = $key;
+	&virtual_server::create_ssl_certificate_directories($d);
+	foreach my $pair ([ 'cert', $cert ], [ 'key', $key ], [ 'ca', $ca ]) {
+		my ($type, $dest) = @$pair;
+		my $src = $file."_".$type;
+		next if (!-r $src);
+		&lock_file($dest);
+		&virtual_server::write_ssl_file_contents($d, $dest, $src);
+		&unlock_file($dest);
 		}
-	if ($key && -r $file."_key") {
-		&lock_file($key);
-		&virtual_server::write_ssl_file_contents($d, $key, $file."_key");
-		&unlock_file($key);
-		}
-	if ($ca && -r $file."_ca") {
-		&lock_file($ca);
-		&virtual_server::write_ssl_file_contents($d, $ca, $file."_ca");
-		&unlock_file($ca);
+	# A restored leaf certificate may have a different chain, or none.
+	if (-r $file."_ca" || -r $file."_cert") {
+		$d->{'ssl_chain'} = -s $file."_ca" ? $ca : undef;
 		}
 	&virtual_server::refresh_ssl_cert_expiry($d);
 	&virtual_server::sync_combined_ssl_cert($d);
 	}
-else {
-	# Make sure the config uses the correct SSL path, in case it was 
-	# changed on restore
-	&feature_save_web_ssl_file($d, 'cert', $d->{'ssl_cert'});
-	&feature_save_web_ssl_file($d, 'key', $d->{'ssl_key'});
-	&feature_save_web_ssl_file($d, 'ca', $d->{'ssl_chain'});
-	}
 
-return 1;
+# Backups contain the first TLS pair. Preserve any additional pairs and
+# leave HTTP-only server blocks without TLS directives.
+$cert = $d->{'ssl_combined'} if ($d->{'ssl_chain'} && $d->{'ssl_combined'});
+foreach my $pair ([ 'ssl_certificate', $cert ], [ 'ssl_certificate_key', $key ]) {
+	my ($name, $path) = @$pair;
+	my $dir = &nginx::find($name, $server);
+	next if (!$dir || !$path || $dir->{'words'}->[0] eq $path);
+	$dir->{'words'}->[0] = $path;
+	&nginx::save_directive($server, [ $dir ], [ $dir ]);
+	}
 }
 
 # feature_clone(&domain, &old-domain)
