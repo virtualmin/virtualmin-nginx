@@ -216,6 +216,11 @@ if (!$d->{'alias'}) {
                 { 'name' => 'error_log',
 		  'words' => [ $elog ] });
 
+	# Disable symlinks unless owners match
+	push(@{$server->{'members'}},
+                { 'name' => 'disable_symlinks',
+		  'words' => [ 'if_not_owner' ] });
+
 	# Add custom directives
 	my $extra_dirs = $tmpl->{$module_name};
 	$extra_dirs = $nginx::config{'extra_dirs'} if ($extra_dirs eq "");
