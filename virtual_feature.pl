@@ -394,9 +394,18 @@ if (!$d->{'alias'}) {
 	# Changing a real virtual host
 	&nginx::lock_all_config_files();
 	my $changed = 0;
-	my $old_alog = &get_nginx_log($d, 0);
-	my $old_elog = &get_nginx_log($d, 1);
+	# Read log paths before changing the server's domain name
+	my $old_alog = &get_nginx_log($oldd, 0);
+	my $old_elog = &get_nginx_log($oldd, 1);
 	my $need_restart = 0;
+
+	# The directory feature has already moved logs inside the home directory
+	if ($d->{'home'} ne $oldd->{'home'}) {
+		foreach my $log ($old_alog, $old_elog) {
+			$log =~ s/^\Q$oldd->{'home'}\E\//$d->{'home'}\//
+				if (defined($log));
+			}
+		}
 
 	# Update domain name in server_name
 	if ($d->{'dom'} ne $oldd->{'dom'}) {
@@ -538,10 +547,18 @@ if (!$d->{'alias'}) {
 			return 0;
 			}
 		&feature_change_web_access_log($d, $new_alog);
-		&rename_logged($old_alog, $new_alog);
-		if ($old_elog ne $new_elog) {
-			&feature_change_web_error_log($d, $new_elog);
-			&rename_logged($old_elog, $new_elog);
+		&feature_change_web_error_log($d, $new_elog)
+			if ($old_elog ne $new_elog);
+
+		# Move access and error logs, keeping rotation suffixes
+		foreach my $p ([ $old_alog, $new_alog ], [ $old_elog, $new_elog ]) {
+			my ($old, $new) = @$p;
+			next if ($old eq $new);
+			foreach my $log (&virtual_server::all_log_files($old)) {
+				my $newlog = $log;
+				$newlog =~ s/^\Q$old\E/$new/;
+				&rename_logged($log, $newlog);
+				}
 			}
 		&virtual_server::link_apache_logs($d, $new_alog, $new_elog);
 		&$virtual_server::second_print(
@@ -604,8 +621,11 @@ if (!$d->{'alias'}) {
 			$virtual_server::text{'setup_done'});
 		}
 
-	# Update owner of log files
-	if ($d->{'user'} ne $oldd->{'user'}) {
+	# Repair log access when the domain or its owner changes
+	if ($d->{'user'} ne $oldd->{'user'} ||
+	    $d->{'dom'} ne $oldd->{'dom'} ||
+	    $d->{'gid'} ne $oldd->{'gid'} ||
+	    $d->{'ugid'} ne $oldd->{'ugid'}) {
 		my $alog = &get_nginx_log($d, 0);
 		my $elog = &get_nginx_log($d, 1);
 		foreach my $l ($alog, $elog) {
@@ -3350,18 +3370,20 @@ return undef;
 }
 
 # set_nginx_log_permissions(&domain, file)
-# Sets the correct user and group perms on a log file
+# Set log permissions, including rotated copies outside the domain home
 sub set_nginx_log_permissions
 {
 my ($d, $log) = @_;
 my $web_user = &get_nginx_user();
 if (&virtual_server::is_under_directory($d->{'home'}, $log)) {
+	# Keep permission changes inside the home limited to the domain user
 	&virtual_server::set_permissions_as_domain_user($d, 0660, $log);
 	}
 else {
-	my @uinfo = getpwnam($web_user);
-	my $web_group = getgrgid($uinfo[3]) || $uinfo[3];
-	&set_ownership_permissions($d->{'uid'}, $web_group, 0660, $log);
+	# Nginx changes the owner on reopen, so retain access via the domain group
+	my $gid = $d->{'gid'} || $d->{'ugid'};
+	my @logs = &unique($log, &virtual_server::all_log_files($log));
+	&set_ownership_permissions($web_user, $gid, 0660, @logs);
 	}
 }
 
