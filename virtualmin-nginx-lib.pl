@@ -615,137 +615,96 @@ foreach my $location (&nginx::find("location", $server)) {
 }
 
 # setup_fcgiwrap_server(&domain)
-# Starts up a fcgiwrap process running as the domain user, and enables it
-# at boot time. Returns an OK flag and the port number selected to listen on.
+# Create and start a systemd socket for the domain's fcgiwrap server, owned by
+# the Nginx user. Returns an OK flag and the socket path, or 0 and an error.
 sub setup_fcgiwrap_server
 {
 my ($d) =  @_;
-
-# Work out socket file for fcgiwrap
-my $socketdir = "/var/fcgiwrap";
-if (!-d $socketdir) {
-	&make_dir($socketdir, 0777);
-	}
-my $domdir = "$socketdir/$d->{'id'}.sock";
-if (!-d $domdir) {
-	&make_dir($domdir, 0770);
-	}
-my $user = &get_nginx_user();
-&set_ownership_permissions($user, $d->{'gid'}, undef, $domdir);
-my $port = "$domdir/socket";
-
-# Get the command
-my ($cmd, $log, $pidfile) = &get_fcgiwrap_server_command($d, $port);
-$cmd || return (0, $text{'fcgid_ecmd'});
-
-# Create init script
-&foreign_require("init");
-my $old_init_mode = $init::init_mode;
-if ($init::init_mode eq "upstart") {
-	$init::init_mode = "init";
-	}
-my $name = &init_script_fcgiwrap_name($d);
-my %cmds_abs = (
-	'echo', &has_command('echo'),
-	'cat', &has_command('cat'),
-	'chmod', &has_command('chmod'),
-	'kill', &has_command('kill'),
-	'sleep', &has_command('sleep'),
-	'fuser', &has_command('fuser'),
-	'rm', &has_command('rm'),
-	);
-if (defined(&init::enable_at_boot_as_user)) {
-	# Init system can run commands as the user
-	&init::enable_at_boot_as_user($name,
-		      "Nginx FCGIwrap server for $d->{'dom'} (Virtualmin)",
-		      "$cmds_abs{'rm'} -f $port ; $cmd >>$log 2>&1 </dev/null & $cmds_abs{'echo'} \$! >$pidfile && sleep 2 && $cmds_abs{'chmod'} 777 $port",
-		      "$cmds_abs{'kill'} `$cmds_abs{'cat'} $pidfile` ; ".
-		      "$cmds_abs{'sleep'} 1 ; ".
-		      "$cmds_abs{'rm'} -f $port",
-		      undef,
-		      { 'fork' => 1,
-			'pidfile' => $pidfile },
-		      $d->{'user'},
-		      );
-	}
-else {
-	# Older Webmin requires use of command_as_user
-	&init::enable_at_boot($name,
-		      "Nginx FCGIwrap server for $d->{'dom'} (Virtualmin)",
-		      &command_as_user($d->{'user'}, 0,
-			"$cmd >>$log 2>&1 </dev/null")." & $cmds_abs{'echo'} \$! >$pidfile && $cmds_abs{'chmod'} +r $pidfile && sleep 2 && $cmds_abs{'chmod'} 777 $port",
-		      &command_as_user($d->{'user'}, 0,
-			"$cmds_abs{'kill'} `$cmds_abs{'cat'} $pidfile`").
-			" ; $cmds_abs{'sleep'} 1".
-			($cmds_abs{'fuser'} ? " ; $cmds_abs{'fuser'} $port | xargs kill"
-					    : "").
-			" ; $cmds_abs{'rm'} -f $port",
-		      undef,
-		      { 'fork' => 1,
-			'pidfile' => $pidfile },
-		      );
-	}
-$init::init_mode = $old_init_mode;
-
-# Launch it, and save the PID
-&init::start_action($name);
-
-return (1, $port);
+return &virtual_server::setup_fcgiwrap_server($d, &get_nginx_user());
 }
 
 # delete_fcgiwrap_server(&domain)
-# Shut down the fcgiwrap process, and delete it from starting at boot
+# Stop the site's worker and remove its current and legacy sockets.
 sub delete_fcgiwrap_server
 {
 my ($d) = @_;
-
-# Stop the server
-&foreign_require("init");
-my $name = &init_script_fcgiwrap_name($d);
-&init::stop_action($name);
-
-# Delete init script
-my $old_init_mode = $init::init_mode;
-if ($init::init_mode eq "upstart") {
-        $init::init_mode = "init";
-        }
-&init::disable_at_boot($name);
-&init::delete_at_boot($name);
-$init::init_mode = $old_init_mode;
-
-# Delete socket file, if any
-if ($d->{'nginx_fcgiwrap_port'} &&
-    $d->{'nginx_fcgiwrap_port'} =~ /^(\/\S+)\/socket$/) {
-	my $domdir = $1;
-	&unlink_file($d->{'nginx_fcgiwrap_port'});
-	&unlink_file($domdir);
-	}
+&virtual_server::delete_fcgiwrap_server($d, $d->{'nginx_fcgiwrap_port'},
+				       "/var/php-nginx");
 }
 
-# get_fcgiwrap_server_command(&domain, port)
-# Returns a command to run the fcgiwrap server, log file and PID file
-sub get_fcgiwrap_server_command
+# fcgiwrap_location(&server)
+# Return the CGI location and its Unix socket, if configured.
+sub fcgiwrap_location
 {
-my ($d, $port) = @_;
-my $cmd = &has_command("fcgiwrap");
-$cmd .= " -s unix:".$port;
-my $log = "$d->{'home'}/logs/fcgiwrap.log";
-my $piddir = "/var/php-nginx";
-if (!-d $piddir) {
-	&make_dir($piddir, 0777);
-	}
-my $pidfile = "$piddir/$d->{'id'}.fcgiwrap.pid";
-return ($cmd, $log, $pidfile);
+my ($server) = @_;
+my ($cgi) = grep { (&web_balancer_location_path($_) || '') eq '/cgi-bin/' }
+		 &nginx::find("location", $server);
+my $pass = $cgi && &nginx::find_value("fastcgi_pass", $cgi);
+my ($port) = ($pass || '') =~ /^unix:(.+)$/;
+return ($cgi, $port);
 }
 
-# init_script_fcgiwrap_name(&domain)
-# Returns the name of the init script for the FCGId server
-sub init_script_fcgiwrap_name
+# prepare_fcgiwrap_server(&domain)
+# Verify the managed handler before creating units. Keep the old worker and
+# saved socket until Nginx accepts the replacement.
+sub prepare_fcgiwrap_server
 {
 my ($d) = @_;
-my $name = "fcgiwrap-$d->{'dom'}";
-$name =~ s/\./-/g;
-return $name;
+my $server = &find_lock_domain_server($d);
+return &text('feat_efind', $d->{'dom'}) if (!$server);
+my ($cgi, $port) = &fcgiwrap_location($server);
+my $new = &virtual_server::get_fcgiwrap_socket_file($d);
+if (!$port || ($port ne $new && $port ne $d->{'nginx_fcgiwrap_port'})) {
+	# Leave a missing or custom location and its units alone.
+	&nginx::unlock_all_config_files();
+	return &text('feat_ecgihandler', $d->{'dom'});
+	}
+my ($ok, $out) = &setup_fcgiwrap_server($d);
+if ($ok && $port ne $new) {
+	# A retry can already have the new handler on disk.
+	&nginx::save_directive($cgi, "fastcgi_pass", [ "unix:$new" ]);
+	&nginx::flush_config_file_lines();
+	}
+&nginx::unlock_all_config_files();
+return $ok ? undef : $out;
+}
+
+# nginx_worker_pids(master-pid, [include-draining])
+# Return serving workers and, when requested, workers finishing old requests.
+sub nginx_worker_pids
+{
+my ($master, $draining) = @_;
+return map { $_->{'pid'} }
+       grep { $_->{'ppid'} == $master &&
+	      ($_->{'args'} eq 'nginx: worker process' ||
+	       ($draining &&
+		$_->{'args'} eq 'nginx: worker process is shutting down')) }
+       &proc::list_processes();
+}
+
+# reload_fcgiwrap_handlers()
+# Give old workers five seconds to finish requests. Keep the old sockets
+# for retry if the reload did not start a new generation of workers.
+sub reload_fcgiwrap_handlers
+{
+my $err = &nginx::test_config();
+return &text('feat_econfig2', &html_escape($err)) if (defined($err));
+my $master = &nginx::is_nginx_running();
+return $text{'feat_notrunning'} if (!$master);
+&foreign_require("proc");
+my %old = map { $_ => 1 } &nginx_worker_pids($master, 1);
+return $text{'feat_ecgireload'} if (!%old);
+$err = &nginx::apply_nginx();
+return &text('feat_eapply', &html_escape($err)) if (defined($err));
+
+# A reload command may only have sent a signal. A new worker confirms
+# the switch even if an old one is still serving a long request.
+for (my $i = 0; $i < 50 && grep { kill(0, $_) } keys %old; $i++) {
+	select(undef, undef, undef, 0.1);
+	}
+$master = &nginx::is_nginx_running();
+return undef if ($master && grep { !$old{$_} } &nginx_worker_pids($master));
+return $text{'feat_ecgireload'};
 }
 
 # url_to_upstream(url)

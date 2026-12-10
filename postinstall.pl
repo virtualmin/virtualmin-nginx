@@ -12,6 +12,52 @@ our (%config, $config_directory, $module_config_file);
 sub module_install
 {
 &migrate_to_stock_nginx_module();
+&migrate_fcgiwrap_servers();
+}
+
+# migrate_fcgiwrap_servers()
+# Moves fcgiwrap servers that create their own sockets to sockets that systemd
+# creates. The domain owner could replace an old socket, but not a new one.
+sub migrate_fcgiwrap_servers
+{
+return if (!&foreign_check("virtual-server"));
+&foreign_require("virtual-server");
+&foreign_require("virtualmin-nginx", "virtual_feature.pl");
+my @prepared;
+foreach my $d (&virtual_server::list_domains()) {
+	my $port = $d->{'nginx_fcgiwrap_port'};
+	next if (!$d->{'virtualmin-nginx'} || !$port ||
+		 $port eq &virtual_server::get_fcgiwrap_socket_file($d));
+	my $err = &prepare_fcgiwrap_server($d);
+	if ($err) {
+		&error_stderr("fcgiwrap migration for $d->{'dom'} : $err");
+		}
+	else {
+		push(@prepared, { %$d });
+		}
+	}
+return if (!@prepared);
+
+# Share one reload across the sites. Keep the legacy records on failure
+# so a later installation can finish the same migration.
+my $err = &reload_fcgiwrap_handlers();
+if ($err) {
+	&error_stderr("Nginx reload during fcgiwrap migration : $err");
+	return;
+	}
+foreach my $old (@prepared) {
+	my $d = &virtual_server::get_lock_domain($old);
+	my $port = $old->{'nginx_fcgiwrap_port'};
+	if ($d && $d->{'nginx_fcgiwrap_port'} eq $port) {
+		$d->{'nginx_fcgiwrap_port'} = &virtual_server::get_fcgiwrap_socket_file($d);
+		if (&virtual_server::save_domain($d)) {
+			&virtual_server::delete_legacy_fcgiwrap_server($old, $port,
+								      "/var/php-nginx");
+			}
+		}
+	&virtual_server::unlock_domain($old);
+	}
+rmdir("/var/fcgiwrap");
 }
 
 # migrate_to_stock_nginx_module()

@@ -215,6 +215,47 @@ subtest 'missing server does not retain the config lock' => sub {
 	ok(!-e "$conf.lock", 'missing server leaves the config unlocked');
 };
 
+subtest 'website-only restore uses the destination TLS files' => sub {
+	my $backup = "$tmp/nginx-backup";
+	open(my $fh, '>', $backup) or die $!;
+	print $fh "server_name beta.invalid;\nlisten 127.0.0.1:80;\n";
+	foreach my $name ('ssl_certificate', 'ssl_certificate_key') {
+		print $fh "$name $tmp/old-$name;\n$name $tmp/second-$name;\n";
+		}
+	close($fh) or die $!;
+	foreach my $type (qw(cert key ca)) {
+		open(my $fh, '>', $backup."_".$type) or die $!;
+		print $fh "fixture\n";
+		close($fh) or die $!;
+		}
+
+	# Exercise the restore caller and parser without writing any real keys.
+	my @writes;
+	local *virtual_server::create_ssl_certificate_directories = sub {};
+	local *virtual_server::write_ssl_file_contents = sub {
+		push(@writes, $_[1]);
+		};
+	local *virtual_server::fix_php_extension_dir = sub {};
+	local *virtual_server::find_html_cgi_dirs = sub {};
+	foreach my $shared (0, 1) {
+		my $domain = { %$d, ssl_same => $shared };
+		@writes = ();
+		is(virtualmin_nginx::feature_restore($domain, $backup,
+			{}, {}, undef, {}), 1, 'website-only restore succeeds');
+		my $server = virtualmin_nginx::find_domain_server($domain);
+		is_deeply([nginx::find_value('ssl_certificate', $server)],
+			[$d->{'ssl_combined'}, "$tmp/second-ssl_certificate"],
+			'the first certificate uses the destination chain');
+		is_deeply([nginx::find_value('ssl_certificate_key', $server)],
+			[$d->{'ssl_key'}, "$tmp/second-ssl_certificate_key"],
+			'the second pair keeps its original key');
+		is_deeply(\@writes, $shared ? [] :
+			[@$d{qw(ssl_cert ssl_key ssl_chain)}],
+			$shared ? 'shared files are untouched' :
+				  'the certificate, key and chain use local files');
+		}
+	};
+
 # CGI setup can take long enough for another domain to move the cached server.
 # Exercise both paths separately so a failed edit cannot spoil the next case.
 foreach my $enable (1, 0) {
@@ -277,10 +318,18 @@ foreach my $case ('active', 'archives', 'home') {
 		my $old = { dom => 'logs.rename.invalid', home => $oldhome,
 			ip => '127.0.0.1', web_port => 80, web_sslport => 443 };
 		my $new = { %$old, dom => 'rename.invalid', home => $newhome };
+		if ($case eq 'home') {
+			$old->{'user'} = 'oldowner';
+			$new->{'user'} = 'newowner';
+			$new->{'nginx_fcgiwrap_port'} = "$tmp/site.sock";
+			}
 		my @suffixes = ($case eq 'archives' ? () : (''), '.1', '.2.gz', '-20260101.gz');
 		open(my $fh, '>', $conf) or die $!;
 		print $fh "http {\n    server {\n".
 			"        server_name $old->{'dom'};\n        listen 127.0.0.1:80;\n";
+		print $fh "        location /cgi-bin/ {\n".
+			  "            fastcgi_pass unix:$tmp/custom.sock;\n        }\n"
+			if $case eq 'home';
 		foreach my $kind ('access', 'error') {
 			print $fh "        ${kind}_log $oldhome/$old->{'dom'}_${kind}_log;\n";
 			my $log = "$newhome/$old->{'dom'}_${kind}_log";
@@ -301,14 +350,33 @@ foreach my $case ('active', 'archives', 'home') {
 			};
 		local *virtual_server::link_apache_logs = sub {};
 		local *virtual_server::register_post_action = sub {};
-		local *virtual_server::fix_php_ini_files = sub {};
+		my (@repairs, @messages, $setups);
+		local *virtualmin_nginx::setup_fcgiwrap_server = sub {
+			$setups++;
+			return (0, 'unexpected socket setup');
+			};
+		local *virtualmin_nginx::set_nginx_log_permissions = sub {
+			push(@repairs, 'log');
+			} if $case eq 'home';
+		local *virtualmin_nginx::get_nginx_user = sub { 'nginx' };
+		local *virtual_server::add_user_to_domain_group = sub {
+			push(@repairs, 'group');
+			};
+		local *virtual_server::fix_php_ini_files = sub { push(@repairs, 'PHP') };
 		local *virtualmin_nginx::feature_get_web_php_mode = sub { return 'none'; };
 		local *virtualmin_nginx::feature_web_supports_cgi = sub { return 0; };
 		local $virtual_server::first_print = sub {};
-		local $virtual_server::second_print = sub {};
+		local $virtual_server::second_print = sub { push(@messages, @_); };
 		nginx::unflush_file_lines($conf);
 		nginx::flush_config_cache();
 		virtualmin_nginx::feature_modify($new, $old);
+		if ($case eq 'home') {
+			ok(!$setups, 'a custom CGI handler creates no socket units');
+			ok(grep(/^\.\. no matching fcgiwrap handler/i, @messages),
+				'the CGI error is reported');
+			is_deeply([ @repairs[-4..-1] ], [ qw(log log group PHP) ],
+				'log, group and PHP repairs finish after the CGI error');
+			}
 		my $server = virtualmin_nginx::find_domain_server($new);
 		ok($server, 'server uses the new domain name');
 		foreach my $kind ('access', 'error') {
